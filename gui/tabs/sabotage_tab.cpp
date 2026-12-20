@@ -1,0 +1,265 @@
+#include "pch-il2cpp.h"
+#include "sabotage_tab.h"
+#include "utility.h"
+#include "gui-helpers.hpp"
+#include "_rpc.h"
+#include "game.h"
+#include "state.hpp"
+#include <random>
+#include <chrono>
+#include <cstdlib>
+#include <ctime>
+#include <iostream>
+
+namespace SabotageTab {
+    // Begone, garbage code.
+
+    using SabotageEntry = std::pair<const char*, SystemTypes__Enum>;
+    using SabotageList = std::vector<SabotageEntry>;
+
+    static const SabotageList skeldSabotages = {
+        {"反应堆", SystemTypes__Enum::Reactor}, {"灯光", SystemTypes__Enum::Electrical},
+        {"氧气", SystemTypes__Enum::LifeSupp}, {"通讯", SystemTypes__Enum::Comms},
+        {"门", SystemTypes__Enum::Doors},
+    };
+    static const SabotageList miraHqSabotages = skeldSabotages;
+    static const SabotageList polusSabotages = {
+        {"地震稳定器", SystemTypes__Enum::Laboratory}, {"灯光", SystemTypes__Enum::Electrical},
+        {"氧气", SystemTypes__Enum::LifeSupp}, {"通讯", SystemTypes__Enum::Comms},
+        {"门", SystemTypes__Enum::Doors},
+    };
+    static const SabotageList airshipSabotages = {
+        {"灯光", SystemTypes__Enum::Electrical}, {"通讯", SystemTypes__Enum::Comms},
+        {"门", SystemTypes__Enum::Doors}, {"坠毁航线", SystemTypes__Enum::HeliSabotage},
+    };
+    static const SabotageList fungleSabotages = {
+        {"反应堆", SystemTypes__Enum::Reactor}, {"门", SystemTypes__Enum::Doors},
+        {"蘑菇混乱", SystemTypes__Enum::MushroomMixupSabotage}, {"通讯", SystemTypes__Enum::Comms},
+    };
+
+    static const SabotageList* GetCurrentSabotageList(const char** outMapName) {
+        const SabotageList* list = &skeldSabotages;
+        const char* mapName = "太空飞船";
+        switch (State.mapType) {
+        case Settings::MapType::Hq: list = &miraHqSabotages; mapName = "MIRA 总部"; break;
+        case Settings::MapType::Pb: list = &polusSabotages; mapName = "波拉斯"; break;
+        case Settings::MapType::Airship: list = &airshipSabotages; mapName = "飞艇"; break;
+        case Settings::MapType::Fungle: list = &fungleSabotages; mapName = "真菌星"; break;
+        default: break;
+        }
+        *outMapName = mapName;
+        return list;
+    }
+
+    void RenderDisableSabotages() {
+        if (!IsHost()) return;
+        const char* mapName = "太空飞船";
+        const SabotageList* list;
+        if (IsInLobby()) {
+            Settings::MapType currentMapType = Settings::MapType::Ship;
+            switch (GameOptions().GetByte(app::ByteOptionNames__Enum::MapId)) {
+            case 1: currentMapType = Settings::MapType::Hq; break;
+            case 2: currentMapType = Settings::MapType::Pb; break;
+            case 4: currentMapType = Settings::MapType::Airship; break;
+            case 5: currentMapType = Settings::MapType::Fungle; break;
+            default: currentMapType = Settings::MapType::Ship; break;
+            }
+            static const SabotageList* lobbyList;
+            switch (currentMapType) {
+            case Settings::MapType::Hq: lobbyList = &miraHqSabotages; mapName = "MIRA 总部"; break;
+            case Settings::MapType::Pb: lobbyList = &polusSabotages; mapName = "波拉斯"; break;
+            case Settings::MapType::Airship: lobbyList = &airshipSabotages; mapName = "飞艇"; break;
+            case Settings::MapType::Fungle: lobbyList = &fungleSabotages; mapName = "真菌星"; break;
+            default: lobbyList = &skeldSabotages; mapName = "太空飞船"; break;
+            }
+            list = lobbyList;
+        }
+        else {
+            list = GetCurrentSabotageList(&mapName);
+        }
+        ImGui::Dummy(ImVec2(3, 3) * State.dpiScale);
+        bool first = true;
+        for (auto& [name, sysType] : *list) {
+            if (!first) ImGui::SameLine();
+            first = false;
+            bool disabled = State.DisabledSabotageTypes.count((int)sysType) > 0;
+            if (ToggleButton(name, &disabled)) {
+                if (disabled) State.DisabledSabotageTypes.insert((int)sysType);
+                else State.DisabledSabotageTypes.erase((int)sysType);
+                State.Save();
+            }
+        }
+    }
+
+    void Render() {
+        if (!IsInGame()) return;
+
+        ImGui::SameLine(100 * State.dpiScale);
+        ImGui::BeginChild("###Sabotage", ImVec2(500 * State.dpiScale, 0), true, ImGuiWindowFlags_NoBackground);
+        ImGui::Dummy(ImVec2(4, 4) * State.dpiScale);
+
+        if (IsHost() && ToggleButton("禁用破坏", &State.DisableSabotages)) {
+            ImGui::Dummy(ImVec2(7, 7) * State.dpiScale);
+            ImGui::Separator();
+            ImGui::Dummy(ImVec2(7, 7) * State.dpiScale);
+        }
+        if (AnimatedButton("修复破坏")) {
+            RepairSabotage(*Game::pLocalPlayer);
+        }
+
+        if (ToggleButton("自动修复破坏", &State.AutoRepairSabotage)) {
+            State.Save();
+        }
+
+        ImGui::NewLine();
+        if (State.DisableSabotages)
+            ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "破坏已被禁用，无法进行任何破坏。");
+        //i skidded some code from https://github.com/scp222thj/MalumMenu/
+
+        if (AnimatedButton("全部破坏")) {
+            if (State.mapType != Settings::MapType::Fungle) {
+                for (uint32_t i = 0; i < 5; i++)
+                    State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Electrical, i));
+            }
+
+            if (State.mapType == Settings::MapType::Ship || State.mapType == Settings::MapType::Hq || State.mapType == Settings::MapType::Fungle)
+                State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Reactor, 128));
+            else if (State.mapType == Settings::MapType::Pb)
+                State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Laboratory, 128));
+            else if (State.mapType == Settings::MapType::Airship)
+                State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::HeliSabotage, 128));
+
+            if (State.mapType == Settings::MapType::Ship || State.mapType == Settings::MapType::Hq)
+                State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::LifeSupp, 128));
+
+            if (State.mapType == Settings::MapType::Fungle)
+                State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::MushroomMixupSabotage, 1));
+
+            State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Comms, 128));
+        }
+
+        if (AnimatedButton("随机破坏")) {
+            switch (State.mapType) {
+            case Settings::MapType::Pb:
+            {
+                int randIndex = randi(1, 3);
+                switch (randIndex) {
+                case 1:
+                {
+                    for (uint32_t i = 0; i < 5; i++)
+                        State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Electrical, i));
+                } break;
+                case 2: State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Laboratory, 128)); break;
+                case 3: State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Comms, 128)); break;
+                }
+            }
+            break;
+            case Settings::MapType::Airship:
+            {
+                int randIndex = randi(1, 3);
+                switch (randIndex) {
+                case 1:
+                {
+                    for (uint32_t i = 0; i < 5; i++)
+                        State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Electrical, i));
+                } break;
+                case 2: State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::HeliSabotage, 128)); break;
+                case 3: State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Comms, 128)); break;
+                }
+            }
+            break;
+            case Settings::MapType::Fungle:
+            {
+                int randIndex = randi(1, 3);
+                switch (randIndex) {
+                case 1: State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::MushroomMixupSabotage, 1)); break;
+                case 2: State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Reactor, 128)); break;
+                case 3: State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Comms, 128)); break;
+                }
+            }
+            break;
+            default:
+            {
+                int randIndex = randi(1, 4);
+                switch (randIndex) {
+                case 1:
+                {
+                    for (uint32_t i = 0; i < 5; i++)
+                        State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Electrical, i));
+                } break;
+                case 2: State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Reactor, 128)); break;
+                case 3: State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::LifeSupp, 128)); break;
+                case 4: State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Comms, 128)); break;
+                }
+            }
+            break;
+            }
+        }
+
+        if (State.mapType != Settings::MapType::Fungle && AnimatedButton("破坏灯光")) {
+            for (uint32_t i = 0; i < 5; i++)
+                State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Electrical, i));
+        }
+        if (State.mapType == Settings::MapType::Ship || State.mapType == Settings::MapType::Hq || State.mapType == Settings::MapType::Fungle) {
+            if (AnimatedButton("破坏反应堆")) {
+                State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Reactor, 128));
+            }
+        }
+        else if (State.mapType == Settings::MapType::Pb) {
+            if (AnimatedButton("破坏地震稳定器")) {
+                State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Laboratory, 128));
+            }
+        }
+        else if (State.mapType == Settings::MapType::Airship) {
+            if (AnimatedButton("破坏坠毁航线")) {
+                State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::HeliSabotage, 128));
+            }
+        }
+        if (State.mapType == Settings::MapType::Ship || State.mapType == Settings::MapType::Hq) {
+            if (AnimatedButton("破坏氧气")) {
+                State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::LifeSupp, 128));
+            }
+        }
+        if (State.mapType == Settings::MapType::Fungle) {
+            if (AnimatedButton("启动蘑菇混乱")) {
+                State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::MushroomMixupSabotage, 1));
+            }
+        }
+        if (AnimatedButton("破坏通讯")) {
+            State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Comms, 128));
+        }
+
+        ImGui::Dummy(ImVec2(7, 7) * State.dpiScale);
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(7, 7) * State.dpiScale);
+
+        if (State.mapType != Settings::MapType::Fungle) {
+            if (ToggleButton("禁用灯光", &State.DisableLights)) {
+                if (auto switchSystem = (SwitchSystem*)il2cpp::Dictionary((*Game::pShipStatus)->fields.Systems)[SystemTypes__Enum::Electrical]) {
+                    auto actualSwitches = switchSystem->fields.ActualSwitches;
+                    auto expectedSwitches = switchSystem->fields.ExpectedSwitches;
+
+                    auto switchMask = 1 << ((State.DisableLights ? 0 : 5) & 0x1F);
+
+                    if ((actualSwitches & switchMask) != ((State.DisableLights ? ~expectedSwitches : expectedSwitches) & switchMask)) {
+                        State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Electrical, 5));
+                    }
+                }
+            }
+            ImGui::SameLine();
+            if (ToggleButton("禁用灯光 [自动移动开关]", &State.DisableLightSwitches)) State.Save();
+        }
+
+        if (ToggleButton("禁用通讯修复", &State.DisableComms)) State.Save();
+
+        if (ToggleButton("刷屏破坏反应堆", &State.DisableReactor)) State.Save();
+
+        if ((State.mapType == Settings::MapType::Ship || State.mapType == Settings::MapType::Hq) && ToggleButton("刷屏破坏氧气", &State.DisableOxygen))
+            State.Save();
+
+        if (State.mapType == Settings::MapType::Fungle && ToggleButton("无限蘑菇混乱", &State.InfiniteMushroomMixup))
+            State.Save();
+
+        ImGui::EndChild();
+    }
+}

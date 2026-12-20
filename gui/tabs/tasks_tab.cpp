@@ -1,0 +1,319 @@
+#include "pch-il2cpp.h"
+#include "tasks_tab.h"
+#include "game.h"
+#include "state.hpp"
+#include "utility.h"
+#include "gui-helpers.hpp"
+
+namespace TasksTab {
+	static void RenderTaskEnforcer() {
+		if (ImGui::CollapsingHeader("任务执行者", ImGuiTreeNodeFlags_DefaultOpen)) {
+			ImGui::Dummy(ImVec2(5, 5) * State.dpiScale);
+			if (ToggleButton("自动踢出偷懒玩家", &State.AutoKickSlackers))
+				State.Save();
+			ImGui::SameLine();
+			if (ToggleButton("忽略白名单玩家", &State.AutoKickSlackersIgnoreWhitelist))
+				State.Save();
+			ImGui::Text("宽限期结束后踢出任务进度低于阈值的玩家。");
+			SliderIntV2("任务阈值 %", &State.AutoKickSlackersThreshold, 1, 100, "%d%%", ImGuiSliderFlags_NoInput);
+			SliderIntV2("宽限期（秒）", &State.AutoKickSlackersGrace, 50, 500, "%ds", ImGuiSliderFlags_NoInput);
+		}
+	}
+
+	static void RenderDisableTaskButtons(std::vector<TaskTypes__Enum> taskList, const char* id) {
+		ImVec4 themeCol = State.RgbMenuTheme ? State.RgbColor : (State.GradientMenuTheme ? State.MenuGradientColor : State.MenuThemeColor);
+		ImVec4 themeColDark = ImVec4(themeCol.x * 0.7f, themeCol.y * 0.7f, themeCol.z * 0.7f, themeCol.w);
+		ImVec4 themeColDarker = ImVec4(themeCol.x * 0.5f, themeCol.y * 0.5f, themeCol.z * 0.5f, themeCol.w);
+
+		ImGui::Columns(3, id, false);
+		for (auto taskType : taskList) {
+			int32_t id = (int32_t)taskType;
+			const char* name = TranslateTaskTypes(taskType);
+			bool disabled = State.DisabledTaskTypes.count(id) > 0;
+			ImGui::PushStyleColor(ImGuiCol_Button, disabled ? themeCol : ImVec4(0.f, 0.f, 0.f, 0.f));
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, disabled ? themeColDarker : themeColDark);
+			ImGui::PushStyleColor(ImGuiCol_ButtonActive, themeCol);
+			if (AnimatedButton((std::string(name) + "##" + std::to_string(id)).c_str())) {
+				if (disabled) State.DisabledTaskTypes.erase(id);
+				else State.DisabledTaskTypes.insert(id);
+			}
+			ImGui::PopStyleColor(3);
+			ImGui::NextColumn();
+		}
+		ImGui::Columns(1);
+	}
+
+	static void RenderDisableTasks() {
+		if (ImGui::CollapsingHeader("禁用任务", ImGuiTreeNodeFlags_DefaultOpen)) {
+			ImGui::TextDisabled("已禁用的任务不会在下一局被分配。");
+			ImGui::Dummy(ImVec2(3, 3) * State.dpiScale);
+			if (AnimatedButton("全部清除##disabletasks"))
+				State.DisabledTaskTypes.clear();
+			ImGui::Dummy(ImVec2(3, 3) * State.dpiScale);
+
+			int mapId = GameOptions().GetByte(app::ByteOptionNames__Enum::MapId);
+			const char* mapName = "太空飞船";
+			switch (mapId) {
+			case 1: mapName = "MIRA 总部"; break;
+			case 2: mapName = "波拉斯"; break;
+			case 4: mapName = "飞艇"; break;
+			case 5: mapName = "真菌星"; break;
+			default: break;
+			}
+
+			ImGui::Text("地图: %s", mapName);
+			ImGui::Dummy(ImVec2(3, 3) * State.dpiScale);
+
+			ImGui::Text("普通任务");
+			RenderDisableTaskButtons(GetMapCommonTasks(), "disabledCommonTasksCols");
+
+			ImGui::Text("短任务");
+			RenderDisableTaskButtons(GetMapShortTasks(), "disabledShortTasksCols");
+
+			ImGui::Text("长任务");
+			RenderDisableTaskButtons(GetMapLongTasks(), "disabledLongTasksCols");
+		}
+	}
+
+	void DrainHideTimer() {
+		// reference: https://github.com/MrDiamond64/Hydra/blob/5962db3dbbcb44e63e8afdb20e9173f8f1ced802/src/ui/sections/TrollSection.cs#L126
+
+		if (!GameOptions().HasOptions() || *Game::pGameData == NULL) return;
+
+		GameOptions options;
+		if (options.GetGameMode() != GameModes__Enum::HideNSeek) return;
+
+		auto gameMgr = GameManager_get_Instance(NULL);
+		auto gameFlowHns = (LogicGameFlowHnS*)gameMgr->fields._LogicFlow_k__BackingField;
+
+		if (gameFlowHns == NULL) return;
+
+		auto tasks = GetNormalPlayerTasks(*Game::pLocalPlayer);
+		float hideTime = gameFlowHns->fields.currentHideTime;
+
+		if (IsHost()) {
+			State.rpcQueue.push(new RpcDrainHideTimer(hideTime));
+			return;
+		}
+
+		if (tasks.size() == 0) return; 
+
+		uint32_t targetTaskId = 0;
+		NormalPlayerTask_TaskLength__Enum targetTaskType = NormalPlayerTask_TaskLength__Enum::None;
+		for (auto task : tasks) {
+			// find the longest tasks for the shortest completion count
+			if (task->fields.Length <= targetTaskType) continue;
+
+			targetTaskId = task->fields._._Id_k__BackingField;
+			targetTaskType = task->fields.Length;
+			if (targetTaskType == NormalPlayerTask_TaskLength__Enum::Long) break;
+		}
+
+		// using the game's logic for common/short/long task time deductions instead of using them directly
+		float singleTaskTimeDeduction = 20.f - (float)GameData_get_PlayerCount(*Game::pGameData, NULL);
+		if (targetTaskType != NormalPlayerTask_TaskLength__Enum::Long) singleTaskTimeDeduction /= 2.f;
+
+		int completionCount = (int)ceil(hideTime / singleTaskTimeDeduction);
+
+		for (int i = 0; i < completionCount; ++i) {
+			State.taskRpcQueue.push(new RpcCompleteTask(targetTaskId));
+		}
+	}
+
+	void Render() {
+		bool inGameWithTasks = IsInGame() && GetPlayerData(*Game::pLocalPlayer)->fields.Tasks != NULL;
+		bool lobbyHost = IsInLobby() && IsHost();
+
+		if (!inGameWithTasks && !lobbyHost) return;
+
+		ImGui::SameLine(100 * State.dpiScale);
+		ImGui::BeginChild("###Tasks", ImVec2(500 * State.dpiScale, 0), true, ImGuiWindowFlags_NoBackground);
+
+		if (inGameWithTasks) {
+			auto tasks = GetNormalPlayerTasks(*Game::pLocalPlayer);
+
+			uint16_t tasksCompleted = 0;
+			for (auto task : tasks) {
+				if (task->fields.taskStep == task->fields.MaxStep)
+					++tasksCompleted;
+			}
+
+			auto gameMgr = GameManager_get_Instance(NULL);
+			auto gameFlowHns = (LogicGameFlowHnS*)gameMgr->fields._LogicFlow_k__BackingField;
+
+			if (GameOptions().HasOptions() && gameFlowHns != NULL && IsInGame() &&
+				(tasks.size() != 0 || (IsHost() && gameFlowHns->fields.currentHideTime > 0.f))) {
+				GameOptions options;
+
+				if (options.GetGameMode() == GameModes__Enum::HideNSeek && AnimatedButton("消耗躲藏计时器")) {
+					DrainHideTimer();
+				}
+				ImGui::Dummy(ImVec2(4, 4) * State.dpiScale);
+			}
+			if (IsInGame() && (IsHost() || !State.SafeMode)) {
+				if (AnimatedButton("清空所有人的任务列表")) {
+					for (auto pc : GetAllPlayerControl()) {
+						State.rpcQueue.push(new RpcClearTasks(pc));
+					}
+				}
+				ImGui::SameLine();
+				if (AnimatedButton("刷屏所有人的任务列表")) {
+					for (auto pc : GetAllPlayerControl()) {
+						State.rpcQueue.push(new RpcSpamTasks(pc));
+					}
+				}
+				ImGui::Dummy(ImVec2(4, 4) * State.dpiScale);
+			}
+
+			if (tasks.size() != tasksCompleted) {
+				if (AnimatedButton("完成所有任务")) {
+					CompleteAllTasks();
+				}
+				ImGui::Dummy(ImVec2(4, 4) * State.dpiScale);
+			}
+			if (!State.SafeMode) ImGui::SameLine();
+			if (!State.SafeMode && AnimatedButton("完成所有人的任务")) {
+				for (auto player : GetAllPlayerControl()) {
+					CompleteAllTasks(player);
+				}
+				ImGui::Dummy(ImVec2(4, 4) * State.dpiScale);
+			}
+
+			ImGui::NewLine();
+
+			for (size_t i = 0; i < tasks.size(); ++i) {
+				auto task = tasks[i];
+				if (!NormalPlayerTask_get_IsComplete(task, NULL) && AnimatedButton(("完成##" + std::to_string(task->fields._._Id_k__BackingField)).c_str())) {
+					State.taskRpcQueue.push(new RpcCompleteTask(task->fields._._Id_k__BackingField));
+				}
+				else if (NormalPlayerTask_get_IsComplete(task, NULL)) {
+					ColoredButton(ImVec4(0.f, 1.f, 0.f, 1.f), ("已完成！##" + std::to_string(task->fields._._Id_k__BackingField)).c_str());
+				}
+
+				ImGui::SameLine();
+
+				auto taskIncompleteCol = State.LightMode ? AmongUsColorToImVec4(app::Palette__TypeInfo->static_fields->Black) : AmongUsColorToImVec4(app::Palette__TypeInfo->static_fields->White);
+
+				ImGui::TextColored(NormalPlayerTask_get_IsComplete(task, NULL)
+					? ImVec4(0.0F, 1.0F, 0.0F, 1.0F)
+					: taskIncompleteCol,
+					TranslateTaskTypes(task->fields._.TaskType));
+			}
+
+			if (tasks.size() > 0) {
+				ImGui::Dummy(ImVec2(7, 7) * State.dpiScale);
+				ImGui::Separator();
+				ImGui::Dummy(ImVec2(7, 7) * State.dpiScale);
+			}
+
+			GameOptions options;
+			if (!options.GetBool(app::BoolOptionNames__Enum::VisualTasks, false) && ToggleButton("绕过视觉任务关闭限制", &State.BypassVisualTasks))
+				State.Save();
+
+			if (!State.BypassVisualTasks && options.GetGameMode() == GameModes__Enum::Normal && !options.GetBool(app::BoolOptionNames__Enum::VisualTasks, false)) {
+				ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "本大厅的视觉任务已关闭。");
+				ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "除摄像头外的任何动画都仅在客户端生效！");
+			}
+			else if (!State.BypassVisualTasks && options.GetGameMode() == GameModes__Enum::HideNSeek)
+				ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "在躲猫猫模式中，除摄像头外的动画仅在客户端生效！");
+
+			if (State.mapType == Settings::MapType::Ship) {
+				if (!State.BypassVisualTasks && !options.GetBool(app::BoolOptionNames__Enum::VisualTasks, false)) {
+					if (AnimatedButton("播放护盾动画（仅客户端）"))
+					{
+						State.rpcQueue.push(new RpcPlayAnimation(1));
+					}
+				}
+				else {
+					if (AnimatedButton("播放护盾动画"))
+					{
+						State.rpcQueue.push(new RpcPlayAnimation(1));
+					}
+				}
+			}
+
+			if (State.mapType == Settings::MapType::Ship) {
+				if (!State.BypassVisualTasks && !options.GetBool(app::BoolOptionNames__Enum::VisualTasks, false)) {
+					if (AnimatedButton("播放垃圾桶动画（仅客户端）"))
+					{
+						State.rpcQueue.push(new RpcPlayAnimation(10));
+					}
+				}
+				else {
+					if (AnimatedButton("播放垃圾桶动画"))
+					{
+						State.rpcQueue.push(new RpcPlayAnimation(10));
+					}
+				}
+			}
+
+			if (State.mapType == Settings::MapType::Ship || State.mapType == Settings::MapType::Pb) {
+
+				if (!State.BypassVisualTasks && !options.GetBool(app::BoolOptionNames__Enum::VisualTasks, false)) {
+					if (ToggleButton("播放武器动画（仅客户端）", &State.PlayWeaponsAnimation))
+					{
+						State.Save();
+					}
+				}
+				else {
+					if (ToggleButton("播放武器动画", &State.PlayWeaponsAnimation))
+					{
+						State.Save();
+					}
+				}
+			}
+
+			if (!State.BypassVisualTasks && !options.GetBool(app::BoolOptionNames__Enum::VisualTasks, false)) {
+				if (ToggleButton("播放医疗室扫描动画（仅客户端）", &State.PlayMedbayScan))
+				{
+					if (State.PlayMedbayScan)
+					{
+						State.rpcQueue.push(new RpcSetScanner(true));
+					}
+					else
+					{
+						State.rpcQueue.push(new RpcSetScanner(false));
+					}
+				}
+			}
+			else {
+				if (ToggleButton("播放医疗室扫描动画", &State.PlayMedbayScan))
+				{
+					if (State.PlayMedbayScan)
+					{
+						State.rpcQueue.push(new RpcSetScanner(true));
+					}
+					else
+					{
+						State.rpcQueue.push(new RpcSetScanner(false));
+					}
+				}
+			}
+
+			if (!(State.mapType == Settings::MapType::Hq || State.mapType == Settings::MapType::Fungle) && ToggleButton("假装摄像头正在使用", &State.FakeCameraUsage)) {
+				State.rpcQueue.push(new RpcUpdateSystem(SystemTypes__Enum::Security, (State.FakeCameraUsage ? 1 : 0)));
+			}
+
+			if (IsInMultiplayerGame() && IsInGame()) {
+				float taskPercentage = (*Game::pGameData)->fields.TotalTasks == 0 ? 1.f : (float)(*Game::pGameData)->fields.CompletedTasks / (float)(*Game::pGameData)->fields.TotalTasks;
+				ImGui::TextColored(ImVec4(1.0f - taskPercentage, 1.0f, 1.0f - taskPercentage, 1.0f), "总任务完成度 %.2f%%", taskPercentage * 100);
+			}
+		}
+
+		if (IsHost()) {
+			if (inGameWithTasks) {
+				ImGui::Dummy(ImVec2(7, 7) * State.dpiScale);
+				ImGui::Separator();
+				ImGui::Dummy(ImVec2(7, 7) * State.dpiScale);
+			}
+			RenderTaskEnforcer();
+
+			if (lobbyHost) {
+				ImGui::Dummy(ImVec2(5, 5) * State.dpiScale);
+				RenderDisableTasks();
+			}
+		}
+
+		ImGui::EndChild();
+	}
+}
